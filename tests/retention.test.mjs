@@ -23,7 +23,7 @@ const INTAKE = {
 const KEY_A = "TESTKEY-AAAA1111-BBBB2222-CCCC3333";
 const KEY_B = "TESTKEY-DDDD4444-EEEE5555-FFFF6666";
 
-let modelMode = "ok";          // ok | fail
+let modelMode = "ok";          // ok | fail | hang
 let modelCalls = 0;
 const sha = (k) => crypto.createHash("sha256").update(`lbd:v1:${k}`).digest("hex");
 
@@ -62,6 +62,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   if (u.includes("api.anthropic.com")) {
     modelCalls++;
+    if (modelMode === "hang") return new Promise((_, rej) => opts.signal.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; rej(e); }));
     if (modelMode === "fail") return json(500, { error: { message: "overloaded" } });
     return json(200, { content: [{ type: "text", text: JSON.stringify(report(modelCalls)) }], stop_reason: "end_turn" });
   }
@@ -78,6 +79,7 @@ process.env.SUPABASE_SERVICE_KEY = FAKE_KEY;
 process.env.REPORT_ADMIN_TOKEN = ADMIN_TOKEN;
 process.env.CRON_SECRET = CRON_SECRET;
 process.env.LBD_RETRY_BASE_MS = "1";
+process.env.LBD_MODEL_TIMEOUT_MS = "300"; // so the hang test finishes fast
 
 const gen = (await import("../api/diagnostic.js")).default;
 const buyer = (await import("../api/report.js")).default;
@@ -267,7 +269,7 @@ check("R6j", "admin can delete by record id", r.body.ok === true && (await rowFo
 // expiry + purge
 const KEY_E = "TESTKEY-EXPR0000-EXPR0000-EXPR8888";
 await generate(KEY_E);
-await supa.db.query("update diagnostic_reports set created_at = now() - interval '100 days', retain_until = now() - interval '1 day' where license_hash=$1", [sha(KEY_E)]);
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '100 days', completed_at = now() - interval '99 days', retain_until = now() - interval '1 day' where license_hash=$1", [sha(KEY_E)]);
 r = await retrieve(KEY_E);
 check("R6k", "past retention, retrieval is refused even before purge runs (410 expired)", r.statusCode === 410 && r.body.code === "expired");
 r = await hit(admin, { method: "GET", auth: `Bearer ${CRON_SECRET}` });
@@ -305,6 +307,64 @@ check("R7i", "audit log is append-only (update and delete both refused)", ap ===
 const evDump = JSON.stringify(await supa.q("select * from diagnostic_report_events"));
 check("R7j", "audit log holds no intake content, report content or raw keys", !evDump.includes("owner@example.com") && !evDump.includes("variant") && !evDump.includes("TESTKEY-"));
 check("R7k", "every server call used the service key (no unauthenticated DB calls)", supa.badKeyCalls === 0);
+
+/* =============================== R8 v2 hardening ================================= */
+// Runs against Supabase's REAL default grants (see fake-supabase.mjs), which v1 never tested.
+async function asRole(role, sql, params) {
+  try { await supa.db.exec(`set role ${role}`); await supa.db.query(sql, params); return "allowed"; }
+  catch (e) { return "refused"; } finally { await supa.db.exec("reset role"); }
+}
+check("R8a", "server key (service_role) cannot read records directly — only via logged lbd_retrieve",
+  (await asRole("service_role", "select inputs, report from diagnostic_reports")) === "refused");
+check("R8b", "server key cannot change a record directly",
+  (await asRole("service_role", "update diagnostic_reports set retain_until = retain_until + interval '1 day'")) === "refused");
+const hardDel = [await asRole("service_role", "delete from diagnostic_reports")];
+try { await supa.db.query("delete from diagnostic_reports where license_hash=$1", [sha(KEY_A)]); hardDel.push("allowed"); } catch { hardDel.push("refused"); }
+check("R8c", "no hard delete of a record — not by the server key, not even by the table owner", hardDel.every(x => x === "refused"), hardDel.join("/"));
+const trunc = [await asRole("service_role", "truncate diagnostic_report_events cascade")];
+try { await supa.db.exec("truncate diagnostic_report_events cascade"); trunc.push("allowed"); } catch { trunc.push("refused"); }
+try { await supa.db.exec("truncate diagnostic_reports cascade"); trunc.push("allowed"); } catch { trunc.push("refused"); }
+check("R8d", "audit log and records cannot be TRUNCATEd (server key or owner)", trunc.every(x => x === "refused"), trunc.join("/"));
+check("R8e", "server key cannot write or forge audit rows (lbd_log not callable; no insert right)",
+  (await asRole("service_role", "select lbd_log(null,null,'save','forged','system','{}'::jsonb)")) === "refused" &&
+  (await asRole("service_role", "insert into diagnostic_report_events(event,outcome,actor) values ('save','forged','system')")) === "refused");
+let pubDenied = 0;
+for (const fn of ["lbd_retrieve($1)", "lbd_delete($1,null,'buyer','x')", "lbd_purge_expired(500)", "lbd_extend($1,null,30,'admin')"]) {
+  for (const role of ["anon", "authenticated"]) {
+    const needs = fn.includes("$1");
+    if ((await asRole(role, `select ${fn}`, needs ? [sha(KEY_A)] : [])) === "refused") pubDenied++;
+  }
+}
+check("R8f", "public roles cannot call any lbd_* function even with Supabase default grants (8/8)", pubDenied === 8, `${pubDenied}/8`);
+check("R8g", "audit log still intact after all attack attempts", (await supa.q("select count(*)::int n from diagnostic_report_events"))[0].n > 20);
+
+// late success after failures: retention restarts from generation
+const KEY_LT = "TESTKEY-LATE0000-LATE0000-LATE1212";
+modelMode = "fail"; await generate(KEY_LT); modelMode = "ok";
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '80 days', attempt_started_at = now() - interval '80 days', retain_until = now() + interval '10 days' where license_hash=$1", [sha(KEY_LT)]);
+r = await generate(KEY_LT);
+const lt = await rowFor(KEY_LT);
+const keptFor = (new Date(lt.retain_until) - new Date(lt.completed_at)) / 86400000;
+check("R8h", "a report generated on day 80 (after a failure) is still kept ≥90 days from generation", r.statusCode === 200 && keptFor >= 89.99, `${keptFor.toFixed(2)} days`);
+check("R8i", "each record stores its retention period (retention_days) and end date (retain_until)", lt.retention_days === 90 && !!lt.retain_until);
+threw = false;
+try { await supa.db.query("update diagnostic_reports set retain_until = completed_at + interval '30 days' where license_hash=$1", [sha(KEY_LT)]); } catch { threw = true; }
+check("R8j", "database refuses a retention end under 90 days after the report was generated", threw);
+
+// hung model: ends in a recorded failure, not an open attempt
+const KEY_H = "TESTKEY-HANG0000-HANG0000-HANG1313";
+modelMode = "hang"; r = await generate(KEY_H); modelMode = "ok";
+const rh = await rowFor(KEY_H);
+check("R8k", "a hung model call times out into a recorded 'failed' state (not left pending)", r.statusCode === 504 && rh.status === "failed" && rh.failure_reason === "model_timeout", `${r.statusCode} ${rh.status} ${rh.failure_reason}`);
+
+// key header handling for both Supabase key styles
+const seen = []; const realHandle = supa.handle;
+supa.handle = async (u, o) => { seen.push(o.headers); return json(200, { found: false, reason: "not_found" }); };
+process.env.SUPABASE_SERVICE_KEY = "sb_secret_TESTONLY"; await retrieve(KEY_B);
+process.env.SUPABASE_SERVICE_KEY = "eyJTESTONLY.jwt.sig"; await retrieve(KEY_B);
+supa.handle = realHandle; process.env.SUPABASE_SERVICE_KEY = FAKE_KEY;
+check("R8l", "new-style secret key sent as apikey only; legacy JWT key also as Bearer",
+  seen[0].apikey === "sb_secret_TESTONLY" && !("Authorization" in seen[0]) && seen[1].Authorization === "Bearer eyJTESTONLY.jwt.sig");
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

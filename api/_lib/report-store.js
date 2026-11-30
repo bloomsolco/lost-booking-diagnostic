@@ -114,7 +114,9 @@ async function rpcOnce(fn, args) {
       headers: {
         "Content-Type": "application/json",
         "apikey": key,
-        "Authorization": `Bearer ${key}`,
+        // Legacy service_role keys are JWTs and go in Authorization too. Newer Supabase
+        // secret keys (sb_secret_…) are not JWTs and are sent in the apikey header only.
+        ...(/^eyJ/.test(key) ? { "Authorization": `Bearer ${key}` } : {}),
       },
       body: JSON.stringify(args),
     });

@@ -12,7 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const MIGRATION = path.join(here, "..", "db", "migrations", "0001_bsc030_report_retention.sql");
 
 export const FAKE_URL = "https://fake-project.supabase.test";
-export const FAKE_KEY = "TEST_SERVICE_ROLE_KEY";
+export const FAKE_KEY = "eyJTEST.service_role.key"; // JWT-shaped, like a legacy service_role key
 
 // Argument types per function, so named-notation calls get explicit casts.
 const SIGS = {
@@ -29,6 +29,13 @@ export async function createFakeSupabase() {
   const db = new PGlite();
   // Mirrors Supabase: service_role bypasses RLS; anon/authenticated do not.
   await db.exec("create role anon; create role authenticated; create role service_role bypassrls;");
+  // v2: reproduce Supabase's real default grants. Supabase gives anon, authenticated AND
+  // service_role ALL rights on every new table/function in public. Without this, a migration
+  // that forgets to revoke them still passes tests (the v1 candidate did exactly that).
+  await db.exec(`grant usage on schema public to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;`);
   await db.exec(fs.readFileSync(MIGRATION, "utf8"));
 
   const state = {
@@ -42,7 +49,7 @@ export async function createFakeSupabase() {
     const m = String(url).match(/\/rest\/v1\/rpc\/([a-z_]+)$/);
     const fn = m && m[1];
     const h = opts.headers || {};
-    if (h.apikey !== FAKE_KEY || h.Authorization !== `Bearer ${FAKE_KEY}`) {
+    if (h.apikey !== FAKE_KEY || ("Authorization" in h && h.Authorization !== `Bearer ${FAKE_KEY}`)) {
       state.badKeyCalls++;
       return json(401, { message: "invalid key" });
     }

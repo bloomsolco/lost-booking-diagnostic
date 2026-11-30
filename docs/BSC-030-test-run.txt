@@ -1,0 +1,148 @@
+PASS  R1a first generation stores and returns 200 — status 200
+PASS  R1b inputs stored in fixed format lbd.inputs.v1 with exactly the 13 intake fields, no extras
+PASS  R1g responses always emit intake fields in the fixed order — name,email,business,location,type,website,booking,google,social,service,ideal,problem,focus
+PASS  R1c report stored in fixed format lbd.report.v1 (report, source_log, notes, model, generated_at)
+PASS  R1d database refuses inputs in any other format
+PASS  R1e database refuses a report in any other format
+PASS  R1f source_log stored without raw page HTML
+PASS  R2a record keyed by sha256 of the license key, one row per purchase
+PASS  R2b Gumroad sale id + product id recorded on the row — TEST-SALE-3333
+PASS  R2c raw license key appears nowhere in the database (rows or events)
+PASS  R2d Gumroad verification still never consumes a use — harness throws if increment_uses_count != false
+PASS  R3a buyer retrieves with license key → 200
+PASS  R3b two retrievals are byte-identical
+PASS  R3c retrieval is byte-identical to the original generation response
+PASS  R3d re-submitting the intake replays the stored report — no new model call
+PASS  R3e replayed report equals the stored one (variant 1), not a regeneration
+PASS  R3f replay does not overwrite stored inputs
+PASS  R3g a different valid key cannot see report A (404 not_found, no content)
+PASS  R3h an unrecognised key is refused by Gumroad check (403)
+PASS  R3i public (anon/authenticated) roles cannot read tables or call retrieve — 6/6 denied — 6/6
+PASS  R3j admin endpoint has no read action (cannot view a report)
+PASS  R3k refunded purchase cannot generate (403) and nothing is stored
+PASS  R4a a complete record cannot lose its report (constraint)
+PASS  R4b a complete record cannot lose its inputs (constraint)
+PASS  R4c no row anywhere holds a report without inputs
+PASS  R4d report and inputs live in one row, written by one transaction
+PASS  R5a failures 1 and 2 leave a retryable 'failed' state with attempts remaining — failed/failed 2/1
+PASS  R5b failure 3 ends in final state 'failed_final', reported to buyer as final
+PASS  R5c after the cap, further attempts are refused (409) without calling the model
+PASS  R5d failure reason recorded on the record
+PASS  R5e a second submit while one is running gets 409 in_progress, no model call
+PASS  R5f an attempt silent for >5 min is closed out, counted, and retried
+PASS  R5g the abandoned attempt is logged
+PASS  R5h storage outage → 503 before any model spend; nothing half-written
+PASS  R5i save whose response is lost is retried safely: stored once, buyer gets 200 — stored,already_stored
+PASS  R5j save that cannot be written: buyer still gets the report with stored:false + warning
+PASS  R5k …and the record ends in a clear failed state with reason storage_write_failed
+PASS  R5l a failing save is retried a bounded number of times (exactly 1 + 3), then stops — 4 tries
+PASS  R6a each record stores retain_until = created_at + 90 days — 90.000 days
+PASS  R6b a configured retention below 90 days is clamped up to 90
+PASS  R6c database refuses any retention under 90 days
+PASS  R6d admin can extend retention (to ~365 days out)
+PASS  R6e extend never shortens retention
+PASS  R6f admin endpoint is invisible (404) without the right token
+PASS  R6g buyer can delete with their key: inputs and report scrubbed, tombstone kept
+PASS  R6h deleted report can no longer be retrieved (410)
+PASS  R6i deleted purchase cannot silently regenerate (410, no model call)
+PASS  R6j admin can delete by record id
+PASS  R6k past retention, retrieval is refused even before purge runs (410 expired)
+PASS  R6l daily purge (cron GET) scrubs every expired record — {"ok":true,"purged":1}
+PASS  R6m purge cannot be triggered without the cron secret
+PASS  R6n unexpired records survive the purge
+PASS  R6o refunded purchase: retrieval refused (403) but buyer can still delete their data
+PASS  R7a save logged
+PASS  R7b every retrieval logged (2 served via buyer endpoint)
+PASS  R7c failed lookups also logged (not_found for key B, expired for key E)
+PASS  R7d buyer deletion logged with actor=buyer
+PASS  R7e admin deletion logged with actor=admin
+PASS  R7f extension logged with old and new dates
+PASS  R7g purge logged per record
+PASS  R7h replay and failures logged
+PASS  R7i audit log is append-only (update and delete both refused)
+PASS  R7j audit log holds no intake content, report content or raw keys
+PASS  R7k every server call used the service key (no unauthenticated DB calls)
+PASS  R8a server key (service_role) cannot read records directly — only via logged lbd_retrieve
+PASS  R8b server key cannot change a record directly
+PASS  R8c no hard delete of a record — not by the server key, not even by the table owner — refused/refused
+PASS  R8d audit log and records cannot be TRUNCATEd (server key or owner) — refused/refused/refused
+PASS  R8e server key cannot write or forge audit rows (lbd_log not callable; no insert right)
+PASS  R8f public roles cannot call any lbd_* function even with Supabase default grants (8/8) — 8/8
+PASS  R8g audit log still intact after all attack attempts
+PASS  R8h a report generated on day 80 (after a failure) is still kept ≥90 days from generation — 90.00 days
+PASS  R8i each record stores its retention period (retention_days) and end date (retain_until)
+PASS  R8j database refuses a retention end under 90 days after the report was generated
+PASS  R8k a hung model call times out into a recorded 'failed' state (not left pending) — 504 failed model_timeout
+PASS  R8l new-style secret key sent as apikey only; legacy JWT key also as Bearer
+
+76 passed, 0 failed
+PASS  T1 invalid license → 403
+PASS  T2 refunded purchase → 403
+PASS  T3 valid license → 200 verified report
+PASS  T4a client model ignored
+PASS  T4b client system ignored
+PASS  T4c client messages ignored
+PASS  T4d client tokens/tools ignored
+PASS  T5a website retrieved
+PASS  T5b booking retrieved
+PASS  T5c google redirect→login = UNAVAILABLE (login metadata rejected)
+PASS  T5d social JS-shell with OG tags = PARTIAL
+PASS  T5e retrieved text reaches the model
+PASS  T5f unavailable content NOT sent as content
+PASS  T5g preview metadata reaches the model as PREVIEW METADATA ONLY
+PASS  T5h OBSERVED citing a PARTIAL source stays OBSERVED
+PASS  T5i OBSERVED citing unavailable source downgraded to INTAKE-REPORTED
+PASS  T5j downgrade recorded in validation notes
+PASS  T5L1 login-path URL never reported as Reviewed
+PASS  T5L2 login-path reason is customer-legible
+PASS  T5L3 login page content never sent to the model
+PASS  T5L4 no leak may cite the login-walled source
+PASS  T5M real profile page still classified normally (PARTIAL)
+PASS  T5k timeout = UNAVAILABLE(Timed out)
+PASS  T12a instagram host is UNAVAILABLE
+PASS  T12b reason blames the platform, not our tooling
+PASS  T12c reason never reads as a fetch failure
+PASS  T12d no leak cites the unread social profile
+PASS  T12e bare @handle normalized to instagram.com then skipped
+PASS  T12f other social hosts still retrieved (PARTIAL)
+PASS  T15a no photo line reaches the model
+PASS  T15b no photo count in any form
+PASS  T15c photos not even requested from Places
+PASS  T15d real profile data still reaches the model
+PASS  T15e model instructed not to assert accuracy
+PASS  T16a site social-link observation reaches the model
+PASS  T16b absence of social links is stated plainly
+PASS  T13a Maps search → UNAVAILABLE
+PASS  T13b reason names the real problem
+PASS  T14a deep pages retrieved
+PASS  T14b priority-service page followed
+PASS  T14c blog and legal pages skipped
+PASS  T14d off-domain links never followed
+PASS  T14e deep-page content reaches the model
+PASS  T14f deep pages capped
+PASS  T14g raw html never returned to the client
+PASS  T19a no SITE_PAGE label in customer-facing copy
+PASS  T19b no WEBSITE/BOOKING label in customer-facing copy
+PASS  T19c label replaced with the real page name
+PASS  T19d repair recorded in validation notes
+PASS  T19e leak.sources still carries raw labels for badges
+PASS  T19f prompt forbids internal labels in visible text
+PASS  T6 score corrected to scorecard sum + band realigned
+PASS  T7 wrong quick-win count → 422
+PASS  T8 revenue claim → 422
+PASS  T9 private/loopback URLs → UNAVAILABLE(not publicly reachable)
+PASS  T10a missing required intake field → 400
+PASS  T10b oversized field truncated + unknown fields dropped
+PASS  T17a same-name different-city profile discarded
+PASS  T17b wrong-location data never reaches the model
+PASS  T17c matching city still RETRIEVED
+PASS  T18a absent hours not shouted as a deficiency
+PASS  T18b absent hours framed as unknown
+PASS  T11a key set + name match → GOOGLE_PROFILE RETRIEVED via Places
+PASS  T11b live profile data reaches the model
+PASS  T11c source log preserves the supplied GBP url
+PASS  T11d wrong-business result discarded → falls back to fetch path (UNAVAILABLE)
+PASS  T11e Places API error → graceful fallback, no crash
+PASS  T11f no key → pre-existing behavior unchanged
+
+68 passed, 0 failed

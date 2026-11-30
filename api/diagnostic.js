@@ -23,6 +23,9 @@ import * as store from "./_lib/report-store.js";
 const MODEL = "claude-sonnet-4-6";
 const MAX_TOKENS = 8000;
 const TEMPERATURE = 0.4;
+/* BSC-030 v2: a hung model call must end in a recorded failure, not an open attempt.
+   Kept well under STALE_ATTEMPT_SECONDS (300s) including source retrieval time. */
+const MODEL_TIMEOUT_MS = Number(process.env.LBD_MODEL_TIMEOUT_MS || 150000);
 
 const FETCH_TIMEOUT_MS = 12000;
 const MAX_REDIRECTS = 3;
@@ -228,8 +231,13 @@ async function generateReport(d) {
     const citableLabels = [...fullLabels, ...partialLabels];
 
     /* ---- 4. Server-owned Anthropic request ---- */
-    const anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
+    const modelCtrl = new AbortController();
+    const modelTimer = setTimeout(() => modelCtrl.abort(), MODEL_TIMEOUT_MS);
+    let anthropicRes;
+    try {
+    anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
+      signal: modelCtrl.signal,
       headers: {
         "Content-Type": "application/json",
         "x-api-key": process.env.ANTHROPIC_API_KEY,
@@ -243,8 +251,15 @@ async function generateReport(d) {
         messages: [{ role: "user", content: buildUserMessage(d, sourceLog) }],
       }),
     });
-    const apiData = await anthropicRes.json();
-    if (!anthropicRes.ok) {
+    } catch (e) {
+      clearTimeout(modelTimer);
+      return { ok: false, status: 504, reason: e && e.name === "AbortError" ? "model_timeout" : "model_network_error",
+               error: "The report engine took too long to respond. Please try again in a moment." };
+    }
+    clearTimeout(modelTimer);
+    let apiData;
+    try { apiData = await anthropicRes.json(); } catch { apiData = null; }
+    if (!anthropicRes.ok || !apiData) {
       return { ok: false, status: 502, reason: `model_http_${anthropicRes.status}`, error: "The report engine is temporarily unavailable. Please try again in a moment." };
     }
     if (apiData.stop_reason === "max_tokens") {

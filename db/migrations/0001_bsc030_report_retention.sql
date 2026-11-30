@@ -7,8 +7,9 @@
 -- Access model
 --   * One row per purchase (unique license_hash). The raw license key is never stored:
 --     license_hash = sha256('lbd:v1:' || license_key), computed server-side.
---   * RLS on, zero policies, table + function privileges revoked from anon/authenticated.
---     Only the server (service_role key, held in Vercel env) can reach anything.
+--   * RLS on, zero policies, table privileges revoked from EVERY API role (anon,
+--     authenticated AND service_role). The server's service key can only call the lbd_*
+--     functions (SECURITY DEFINER), never touch the tables directly.
 --   * Every state change and every read goes through one of the lbd_* functions below,
 --     and each function writes its audit event IN THE SAME TRANSACTION as the change.
 --     A save, retrieval or deletion therefore cannot happen without its log row.
@@ -18,6 +19,7 @@ create table if not exists public.diagnostic_reports (
   license_hash        text not null unique check (license_hash ~ '^[0-9a-f]{64}$'),
   gumroad_product_id  text not null,
   gumroad_sale_id     text,
+  retention_days      int  not null default 90 check (retention_days >= 90),
   status              text not null check (status in ('pending','complete','failed','failed_final','deleted')),
   attempts            int  not null default 1 check (attempts between 1 and 10),
   max_attempts        int  not null default 3 check (max_attempts between 1 and 10),
@@ -31,7 +33,10 @@ create table if not exists public.diagnostic_reports (
   deleted_at          timestamptz,
 
   -- Requirement 6: every record carries its own retention, never shorter than 90 days.
-  constraint retention_min_90_days   check (retain_until >= created_at + interval '90 days'),
+  -- v2: the floor is measured from creation AND from the moment the report was generated, so a
+  -- report produced late (after earlier failed attempts) is still kept a full retention period.
+  constraint retention_min_90_days   check (retain_until >= created_at + interval '1 day' * retention_days),
+  constraint retention_after_report  check (completed_at is null or retain_until >= completed_at + interval '1 day' * retention_days),
   -- Requirement 4: a finished report always has its inputs beside it, in the same row.
   constraint complete_has_both       check (status <> 'complete' or (inputs is not null and report is not null and completed_at is not null)),
   constraint report_only_if_complete check (report is null or status = 'complete'),
@@ -68,15 +73,43 @@ drop trigger if exists lbd_events_no_change on public.diagnostic_report_events;
 create trigger lbd_events_no_change before update or delete on public.diagnostic_report_events
   for each row execute function public.lbd_events_append_only();
 
+-- v2: TRUNCATE skips row triggers, and Supabase grants it to service_role by default.
+create or replace function public.lbd_no_truncate() returns trigger
+language plpgsql as $$
+begin
+  raise exception '% cannot be truncated (BSC-030 audit/retention)', tg_table_name;
+end $$;
+drop trigger if exists lbd_events_no_truncate on public.diagnostic_report_events;
+create trigger lbd_events_no_truncate before truncate on public.diagnostic_report_events
+  for each statement execute function public.lbd_no_truncate();
+drop trigger if exists lbd_reports_no_truncate on public.diagnostic_reports;
+create trigger lbd_reports_no_truncate before truncate on public.diagnostic_reports
+  for each statement execute function public.lbd_no_truncate();
+
+-- v2: records are never hard-deleted. Deletion = scrub to a tombstone via lbd_delete /
+-- lbd_purge_expired, which always writes its audit row.
+create or replace function public.lbd_reports_no_delete() returns trigger
+language plpgsql as $$
+begin
+  raise exception 'diagnostic_reports rows are scrubbed, never deleted; use lbd_delete';
+end $$;
+drop trigger if exists lbd_reports_no_hard_delete on public.diagnostic_reports;
+create trigger lbd_reports_no_hard_delete before delete on public.diagnostic_reports
+  for each row execute function public.lbd_reports_no_delete();
+
 alter table public.diagnostic_reports       enable row level security;
 alter table public.diagnostic_report_events enable row level security;
-revoke all on public.diagnostic_reports, public.diagnostic_report_events from public, anon, authenticated;
+-- v2: service_role is revoked too (Supabase grants it ALL by default). Nobody holds direct
+-- table rights; the only door is the lbd_* functions below, which run as the owner
+-- (SECURITY DEFINER) and log every action. So even the server's service key cannot read,
+-- change, hard-delete or truncate a record without leaving an audit row.
+revoke all on public.diagnostic_reports, public.diagnostic_report_events from public, anon, authenticated, service_role;
 
 /* ------------------------------------------------------------------ helpers */
 
 create or replace function public.lbd_log(p_report_id uuid, p_license_hash text, p_event text,
                                           p_outcome text, p_actor text, p_detail jsonb default '{}'::jsonb)
-returns void language sql set search_path = public as $$
+returns void language sql security definer set search_path = public, pg_temp as $$
   insert into diagnostic_report_events (report_id, license_hash, event, outcome, actor, detail)
   values (p_report_id, p_license_hash, p_event, p_outcome, p_actor, coalesce(p_detail, '{}'::jsonb));
 $$;
@@ -93,7 +126,7 @@ $$;
 create or replace function public.lbd_claim(
   p_license_hash text, p_product_id text, p_sale_id text, p_inputs jsonb,
   p_retention_days int, p_stale_seconds int, p_max_attempts int)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   r diagnostic_reports;
   v_days int := greatest(coalesce(p_retention_days, 90), 90);
@@ -103,9 +136,9 @@ begin
   end if;
 
   insert into diagnostic_reports (license_hash, gumroad_product_id, gumroad_sale_id, status,
-                                  attempts, max_attempts, inputs, retain_until)
+                                  attempts, max_attempts, inputs, retention_days, retain_until)
   values (p_license_hash, p_product_id, p_sale_id, 'pending', 1,
-          least(greatest(coalesce(p_max_attempts, 3), 1), 10), p_inputs,
+          least(greatest(coalesce(p_max_attempts, 3), 1), 10), p_inputs, v_days,
           now() + make_interval(days => v_days))
   on conflict (license_hash) do nothing
   returning * into r;
@@ -168,7 +201,7 @@ end $$;
    that holds the claim may write. Returns the stored inputs + report. Idempotent: re-sending the identical report for the
    same attempt (a retry after a lost response) succeeds without a second write.        */
 create or replace function public.lbd_complete(p_report_id uuid, p_attempt int, p_report jsonb)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports;
 begin
   if p_report is null or p_report->>'format' is distinct from 'lbd.report.v1' then
@@ -189,7 +222,10 @@ begin
                     jsonb_build_object('attempt', p_attempt, 'status', r.status, 'current_attempt', r.attempts));
     return jsonb_build_object('ok', false, 'reason', 'stale_attempt', 'status', r.status);
   end if;
-  update diagnostic_reports set status = 'complete', report = p_report, completed_at = now()
+  -- v2: retention restarts from the moment the report exists, never shorter than before.
+  update diagnostic_reports
+     set status = 'complete', report = p_report, completed_at = now(),
+         retain_until = greatest(retain_until, now() + interval '1 day' * retention_days)
    where id = r.id returning * into r;
   perform lbd_log(r.id, r.license_hash, 'save', 'stored', 'system', jsonb_build_object('attempt', p_attempt));
   -- Return the record exactly as stored, so the first response is built from the same
@@ -199,7 +235,7 @@ end $$;
 
 /* ------------------------------------------------------------------ fail */
 create or replace function public.lbd_fail(p_report_id uuid, p_attempt int, p_reason text)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports; v_status text;
 begin
   select * into r from diagnostic_reports where id = p_report_id for update;
@@ -218,7 +254,7 @@ end $$;
    The only read path. Looks up by license_hash alone — there is no list, search or
    by-id read, so a report can only be reached by someone holding its license key.  */
 create or replace function public.lbd_retrieve(p_license_hash text)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports;
 begin
   select * into r from diagnostic_reports where license_hash = p_license_hash;
@@ -246,7 +282,7 @@ end $$;
    Scrubs inputs and report; keeps a tombstone (hash, product, dates, status) so the
    purchase cannot silently regenerate and so the audit trail still resolves.        */
 create or replace function public.lbd_delete(p_license_hash text, p_report_id uuid, p_actor text, p_reason text)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports;
 begin
   if p_actor not in ('buyer','admin') then raise exception 'lbd_delete: bad actor'; end if;
@@ -273,7 +309,7 @@ end $$;
 /* ------------------------------------------------------------------ extend
    Retention can only move later; it can never drop below the 90-day floor.          */
 create or replace function public.lbd_extend(p_license_hash text, p_report_id uuid, p_days int, p_actor text)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports; v_new timestamptz;
 begin
   if p_days is null or p_days < 1 or p_days > 3650 then raise exception 'lbd_extend: days must be 1..3650'; end if;
@@ -300,7 +336,7 @@ end $$;
 /* ------------------------------------------------------------------ purge
    Daily job. Scrubs every record whose retention has passed.                       */
 create or replace function public.lbd_purge_expired(p_limit int default 500)
-returns jsonb language plpgsql set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports; n int := 0;
 begin
   for r in select * from diagnostic_reports
@@ -326,11 +362,14 @@ revoke all on function
   public.lbd_retrieve(text),
   public.lbd_delete(text,uuid,text,text),
   public.lbd_extend(text,uuid,int,text),
-  public.lbd_purge_expired(int)
-from public, anon, authenticated;
+  public.lbd_purge_expired(int),
+  public.lbd_events_append_only(),
+  public.lbd_no_truncate(),
+  public.lbd_reports_no_delete()
+from public, anon, authenticated, service_role;
 
+-- lbd_log is internal only: the server cannot write (or forge) log rows directly.
 grant execute on function
-  public.lbd_log(uuid,text,text,text,text,jsonb),
   public.lbd_claim(text,text,text,jsonb,int,int,int),
   public.lbd_complete(uuid,int,jsonb),
   public.lbd_fail(uuid,int,text),
@@ -339,5 +378,3 @@ grant execute on function
   public.lbd_extend(text,uuid,int,text),
   public.lbd_purge_expired(int)
 to service_role;
-grant select, insert, update on public.diagnostic_reports to service_role;
-grant select, insert on public.diagnostic_report_events to service_role;

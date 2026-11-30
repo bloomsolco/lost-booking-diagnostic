@@ -1,6 +1,6 @@
 {
   "git": {
-    "deploymentEnabled": { "bsc-030-report-retention": false }
+    "deploymentEnabled": { "bsc-030-report-retention": false, "bsc-030-retention-v2": false }
   },
   "crons": [
     { "path": "/api/report-admin", "schedule": "17 9 * * *" }
