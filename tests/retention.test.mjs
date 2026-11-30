@@ -232,19 +232,19 @@ check("R5l", "a failing save is retried a bounded number of times (exactly 1 + 3
 /* =============================== R6 retention, extend, delete =================== */
 row = await rowFor(KEY_A);
 const days = (new Date(row.retain_until) - new Date(row.created_at)) / 86400000;
-check("R6a", "each record stores retain_until = created_at + 90 days", Math.round(days) === 90, `${days.toFixed(3)} days`);
+check("R6a", "each record stores retain_until = created_at + 365 days (1 year)", Math.round(days) === 365, `${days.toFixed(3)} days`);
 process.env.REPORT_RETENTION_DAYS = "30";
 const KEY_R = "TESTKEY-RETN0000-RETN0000-RETN5555";
 await generate(KEY_R);
 const rr = await rowFor(KEY_R);
-check("R6b", "a configured retention below 90 days is clamped up to 90", Math.round((new Date(rr.retain_until) - new Date(rr.created_at)) / 86400000) === 90);
+check("R6b", "a configured retention below 1 year is clamped up to 365 days", Math.round((new Date(rr.retain_until) - new Date(rr.created_at)) / 86400000) === 365);
 delete process.env.REPORT_RETENTION_DAYS;
 threw = false;
 try { await supa.db.query("update diagnostic_reports set retain_until = created_at + interval '30 days' where license_hash=$1", [sha(KEY_R)]); } catch { threw = true; }
-check("R6c", "database refuses any retention under 90 days", threw);
-r = await adminCall({ action: "extend", license_key: KEY_A, days: 365 });
+check("R6c", "database refuses any retention under 1 year (30-day attempt)", threw);
+r = await adminCall({ action: "extend", license_key: KEY_A, days: 730 });
 const ext = await rowFor(KEY_A);
-check("R6d", "admin can extend retention (to ~365 days out)", r.body.ok === true && Math.round((new Date(ext.retain_until) - Date.now()) / 86400000) === 365);
+check("R6d", "admin can extend retention (to ~2 years out)", r.body.ok === true && Math.round((new Date(ext.retain_until) - Date.now()) / 86400000) === 730);
 r = await adminCall({ action: "extend", license_key: KEY_A, days: 1 });
 check("R6e", "extend never shortens retention", new Date((await rowFor(KEY_A)).retain_until).getTime() === new Date(ext.retain_until).getTime());
 r = await adminCall({ action: "extend", license_key: KEY_A, days: 365 }, "wrong-token-wrong-token-wrong");
@@ -269,7 +269,7 @@ check("R6j", "admin can delete by record id", r.body.ok === true && (await rowFo
 // expiry + purge
 const KEY_E = "TESTKEY-EXPR0000-EXPR0000-EXPR8888";
 await generate(KEY_E);
-await supa.db.query("update diagnostic_reports set created_at = now() - interval '100 days', completed_at = now() - interval '99 days', retain_until = now() - interval '1 day' where license_hash=$1", [sha(KEY_E)]);
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '400 days', completed_at = now() - interval '399 days', retain_until = now() - interval '1 day' where license_hash=$1", [sha(KEY_E)]);
 r = await retrieve(KEY_E);
 check("R6k", "past retention, retrieval is refused even before purge runs (410 expired)", r.statusCode === 410 && r.body.code === "expired");
 r = await hit(admin, { method: "GET", auth: `Bearer ${CRON_SECRET}` });
@@ -341,15 +341,15 @@ check("R8g", "audit log still intact after all attack attempts", (await supa.q("
 // late success after failures: retention restarts from generation
 const KEY_LT = "TESTKEY-LATE0000-LATE0000-LATE1212";
 modelMode = "fail"; await generate(KEY_LT); modelMode = "ok";
-await supa.db.query("update diagnostic_reports set created_at = now() - interval '80 days', attempt_started_at = now() - interval '80 days', retain_until = now() + interval '10 days' where license_hash=$1", [sha(KEY_LT)]);
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '360 days', attempt_started_at = now() - interval '360 days', retain_until = now() + interval '6 days' where license_hash=$1", [sha(KEY_LT)]);
 r = await generate(KEY_LT);
 const lt = await rowFor(KEY_LT);
 const keptFor = (new Date(lt.retain_until) - new Date(lt.completed_at)) / 86400000;
-check("R8h", "a report generated on day 80 (after a failure) is still kept ≥90 days from generation", r.statusCode === 200 && keptFor >= 89.99, `${keptFor.toFixed(2)} days`);
-check("R8i", "each record stores its retention period (retention_days) and end date (retain_until)", lt.retention_days === 90 && !!lt.retain_until);
+check("R8h", "a report generated on day 360 (after a failure) is still kept ≥365 days from generation", r.statusCode === 200 && keptFor >= 364.99, `${keptFor.toFixed(2)} days`);
+check("R8i", "each record stores its retention period (retention_days) and end date (retain_until)", lt.retention_days === 365 && !!lt.retain_until);
 threw = false;
 try { await supa.db.query("update diagnostic_reports set retain_until = completed_at + interval '30 days' where license_hash=$1", [sha(KEY_LT)]); } catch { threw = true; }
-check("R8j", "database refuses a retention end under 90 days after the report was generated", threw);
+check("R8j", "database refuses a retention end under 1 year after the report was generated", threw);
 
 // hung model: ends in a recorded failure, not an open attempt
 const KEY_H = "TESTKEY-HANG0000-HANG0000-HANG1313";

@@ -1,4 +1,5 @@
--- BSC-030 (DEC-020): keep each paid Lost Booking Diagnostic's inputs + report for >= 90 days.
+-- BSC-030 (DEC-020): keep each paid Lost Booking Diagnostic's inputs + report for >= 1 year
+-- (founder decision Nov 30: 365 days; DEC-020's 90-day minimum is the lower bound it exceeds).
 --
 -- NOT APPLIED. Founder must choose the Supabase project and approve before this runs.
 -- Creates two NEW tables. It does not read, alter or drop any existing table
@@ -19,7 +20,7 @@ create table if not exists public.diagnostic_reports (
   license_hash        text not null unique check (license_hash ~ '^[0-9a-f]{64}$'),
   gumroad_product_id  text not null,
   gumroad_sale_id     text,
-  retention_days      int  not null default 90 check (retention_days >= 90),
+  retention_days      int  not null default 365 check (retention_days >= 365),
   status              text not null check (status in ('pending','complete','failed','failed_final','deleted')),
   attempts            int  not null default 1 check (attempts between 1 and 10),
   max_attempts        int  not null default 3 check (max_attempts between 1 and 10),
@@ -32,10 +33,10 @@ create table if not exists public.diagnostic_reports (
   retain_until        timestamptz not null,
   deleted_at          timestamptz,
 
-  -- Requirement 6: every record carries its own retention, never shorter than 90 days.
+  -- Requirement 6: every record carries its own retention, never shorter than 365 days.
   -- v2: the floor is measured from creation AND from the moment the report was generated, so a
   -- report produced late (after earlier failed attempts) is still kept a full retention period.
-  constraint retention_min_90_days   check (retain_until >= created_at + interval '1 day' * retention_days),
+  constraint retention_min_1_year     check (retain_until >= created_at + interval '1 day' * retention_days),
   constraint retention_after_report  check (completed_at is null or retain_until >= completed_at + interval '1 day' * retention_days),
   -- Requirement 4: a finished report always has its inputs beside it, in the same row.
   constraint complete_has_both       check (status <> 'complete' or (inputs is not null and report is not null and completed_at is not null)),
@@ -129,7 +130,7 @@ create or replace function public.lbd_claim(
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   r diagnostic_reports;
-  v_days int := greatest(coalesce(p_retention_days, 90), 90);
+  v_days int := greatest(coalesce(p_retention_days, 365), 365);
 begin
   if p_inputs is null or p_inputs->>'format' is distinct from 'lbd.inputs.v1' then
     raise exception 'lbd_claim: inputs must use format lbd.inputs.v1';
@@ -307,7 +308,7 @@ begin
 end $$;
 
 /* ------------------------------------------------------------------ extend
-   Retention can only move later; it can never drop below the 90-day floor.          */
+   Retention can only move later; it can never drop below the 1-year floor.           */
 create or replace function public.lbd_extend(p_license_hash text, p_report_id uuid, p_days int, p_actor text)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare r diagnostic_reports; v_new timestamptz;

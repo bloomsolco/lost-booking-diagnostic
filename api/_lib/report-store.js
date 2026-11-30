@@ -21,7 +21,7 @@ export const INPUT_FIELD_ORDER = [
   "service", "ideal", "problem", "focus",
 ];
 
-export const RETENTION_MIN_DAYS = 90;
+export const RETENTION_MIN_DAYS = 365; // founder decision: keep for 1 year (DEC-020 minimum was 90)
 export const MAX_GENERATION_ATTEMPTS = 3;   // requirement 5: retries are capped per purchase
 export const STALE_ATTEMPT_SECONDS = 300;   // an attempt silent for 5 min is treated as dead
 const RPC_TIMEOUT_MS = 8000;
