@@ -23,3 +23,11 @@ acquisition paths** — never estimated social impressions.
 1. Add the GA4 tag (`G-…` measurement ID) to `index.html` `<head>` — events are already wired and no-op safely until then.
 2. Add the same GA4 tag to the offer page on its own host, and use only UTM-tagged links in approved acquisition content.
 3. Reconcile purchases weekly: Gumroad export ↔ GA4 sessions by UTM, logged to the Command Center test record.
+
+## December 10 measurement correction
+- Purchase-link email/license values are consumed once for prefill, then removed from the URL before third-party code. Unknown query parameters and fragments are removed too; bounded UTM labels are retained. Analytics referrers exclude query/fragment data. URL-cleaning failure disables analytics.
+- `intake_page_view` means page boot; `intake_start` now means first trusted input event, once per page load. Historical `intake_start` data is not comparable.
+- `report_print_requested` and `report_print_dialog_closed` describe printing only. `report_save` is retired; browser APIs cannot confirm a PDF was saved. Unsaved-copy guidance remains after cancellation.
+- Existing generation events remain unchanged. Purchase tracking and free-checklist signup tracking are NOT added by this frontend patch; purchase requires independently verified checkout/server evidence.
+- No GA4 property, key-event, stream, privacy-policy page or checkout configuration changes are included. The stream default-URI typo remains a separate metadata cleanup.
+- QA: `node tests/measurement.mjs` covers three license aliases, prefill, sanitized telemetry and referrer, interaction deduplication, print cancellation and fail-closed analytics. Server harness fixtures additionally need public DNS answers for example.com/www.example.com/example.org/example.net/elsewhere.example.net; DNS was mocked for those test-only domains in restricted environments. No real customer data, model calls or license uses.

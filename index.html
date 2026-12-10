@@ -4,15 +4,29 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lost Booking Diagnostic — Bloom Sol Co</title>
-<!-- GA4 (BSC-009 §F). Activates the intake/generation/save events wired below.
-     No PII, no licence keys, no free-text intake is ever sent. Cohort attribution
-     comes from UTM tags on the offer-page links, not from anything measured here. -->
-<script async src="https://www.googletagmanager.com/gtag/js?id=G-XN7BTKCT1E"></script>
+<!-- Capture purchase prefill and clean the URL BEFORE loading any third-party code. -->
 <script>
-window.dataLayer = window.dataLayer || [];
-function gtag(){dataLayer.push(arguments);}
-gtag('js', new Date());
-gtag('config', 'G-XN7BTKCT1E');
+(function(){
+  const params=new URLSearchParams(location.search);
+  let prefill={email:params.get('email')||'',key:params.get('license_key')||params.get('license')||params.get('key')||''};
+  window.consumePurchasePrefill=function(){const value=prefill;prefill=null;delete window.consumePurchasePrefill;return value;};
+  const clean=new URL(location.origin+location.pathname);
+  // Preserve bounded campaign labels, never arbitrary query parameters or fragments.
+  for(const name of ['utm_source','utm_medium','utm_campaign','utm_content','utm_term']){
+    const value=params.get(name);
+    if(value&&/^[a-zA-Z0-9 _.-]{1,80}$/.test(value))clean.searchParams.set(name,value);
+  }
+  let referrer='';
+  try{const ref=new URL(document.referrer);referrer=ref.origin+ref.pathname;}catch(e){}
+  try{history.replaceState(history.state,'',clean.href);}catch(e){return;} // Fail closed: no analytics if URL cleaning fails.
+  window.dataLayer=window.dataLayer||[];
+  window.gtag=function(){window.dataLayer.push(arguments);};
+  gtag('set',{page_location:clean.href,page_referrer:referrer});
+  gtag('js',new Date());
+  gtag('config','G-XN7BTKCT1E',{page_location:clean.href,page_referrer:referrer});
+  const tag=document.createElement('script');tag.async=true;
+  tag.src='https://www.googletagmanager.com/gtag/js?id=G-XN7BTKCT1E';document.head.appendChild(tag);
+})();
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -160,7 +174,7 @@ td.sc{font-family:'Cormorant Garamond',serif;font-weight:700;font-size:15px;whit
       <span class="eyebrow">Your $37 diagnostic</span>
       <h1>Lost Booking Diagnostic Intake</h1>
       <p class="intro">Paste your public-facing links below. Bloom Sol reviews only what a normal prospective client can see before deciding whether to trust you, contact you, or book.</p>
-      <p class="intro-2">No uploads. No screenshots. No logins. No patient information. No analytics. No ad account access.</p>
+      <p class="intro-2">No uploads. No screenshots. No logins. No patient information. No access to your analytics or ad accounts.</p>
     </div>
 
     <div class="q-block" id="licenseBlock" style="border:1.5px solid var(--rose)"><label class="q-label"><span class="q-num">★</span>Your license key <span class="req">*</span></label><p class="q-hint" id="licenseHint">From your Gumroad receipt after purchase. It's checked with Gumroad when your report is generated.</p><input type="text" id="license" placeholder="XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX"></div>
@@ -250,7 +264,7 @@ td.sc{font-family:'Cormorant Garamond',serif;font-weight:700;font-size:15px;whit
       </div>
     </div>
     <p class="save-hint">Your print dialog will open. Choose <b>Save as PDF</b> as the destination (on iPhone, tap Share then Save to Files).</p>
-    <div class="save-banner" id="saveBanner">⚠️ Your report isn't saved yet — tap <b>Save as PDF</b> before you close this tab or switch apps.</div>
+    <div class="save-banner" id="saveBanner">Keep a copy before leaving — tap <b>Save as PDF</b> and confirm the file was saved. Closing the print dialog alone does not confirm a save.</div>
     <div class="doc" id="doc"></div>
     <div class="fail" id="failBox"></div>
   </div>
@@ -296,10 +310,12 @@ function cacheReport(r,d,slog){
 function clearCachedReport(){
   try{sessionStorage.removeItem(REPORT_KEY);}catch(e){}
 }
-function markSaved(){
-  reportSaved=true;
-  track("report_save");
-  const b=document.getElementById("saveBanner");if(b)b.classList.remove("show");
+let printRequested=false;
+function recordPrintDialogClosed(){
+  if(!printRequested)return;
+  printRequested=false;
+  track("report_print_dialog_closed");
+  // afterprint also fires on cancellation; retain the unsaved-report warning.
 }
 window.addEventListener("beforeunload",function(e){
   const reportVisible=document.getElementById("report")&&document.getElementById("report").style.display==="block";
@@ -315,9 +331,9 @@ window.addEventListener("beforeunload",function(e){
    verification happens server-side against Gumroad at generation time. ===== */
 (function(){
   function boot(){
-    const p=new URLSearchParams(location.search);
-    const key=p.get("license_key")||p.get("license")||p.get("key")||"";
-    const em=p.get("email")||"";
+    const prefill=window.consumePurchasePrefill?window.consumePurchasePrefill():{key:"",email:""};
+    const key=prefill.key;
+    const em=prefill.email;
     if(em){const e=document.getElementById("email");if(e&&!e.value)e.value=em;}
     if(key){
       const l=document.getElementById("license");
@@ -327,7 +343,12 @@ window.addEventListener("beforeunload",function(e){
         if(lb&&vb){lb.style.display="none";vb.style.display="block";}
       }
     }
-    track("intake_start");
+    track("intake_page_view");
+    let interacted=false;
+    const form=document.getElementById("formView");
+    if(form)form.addEventListener("input",function(event){
+      if(!interacted&&event.isTrusted){interacted=true;track("intake_start");}
+    });
     // Restore a report lost to refresh/backgrounding this session, if one exists.
     try{
       const cached=sessionStorage.getItem(REPORT_KEY);
@@ -498,9 +519,11 @@ function restart(){
    and Chrome. window.print() produces real vector text at a fraction of the size and
    respects the page-break rules above. */
 function savePDF(){
+  printRequested=true;
+  track("report_print_requested");
   window.print();
 }
-window.addEventListener("afterprint",markSaved);
+window.addEventListener("afterprint",recordPrintDialogClosed);
 </script>
 </body>
 </html>
