@@ -181,3 +181,9 @@ export function extend({ hash = null, reportId = null, days, actor }) {
 export function purgeExpired(limit = 500) {
   return rpc("lbd_purge_expired", { p_limit: limit });
 }
+
+// Founder decision Dec 14 2026: tombstones + their log rows are removed 3 years after deletion.
+export const TOMBSTONE_YEARS = 3;
+export function wipeTombstones(limit = 500) {
+  return rpc("lbd_wipe_tombstones", { p_years: TOMBSTONE_YEARS, p_limit: limit });
+}

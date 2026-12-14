@@ -23,6 +23,7 @@ const SIGS = {
   lbd_delete:  { p_license_hash: "text", p_report_id: "uuid", p_actor: "text", p_reason: "text" },
   lbd_extend:  { p_license_hash: "text", p_report_id: "uuid", p_days: "int", p_actor: "text" },
   lbd_purge_expired: { p_limit: "int" },
+  lbd_wipe_tombstones: { p_years: "int", p_limit: "int" },
 };
 
 export async function createFakeSupabase() {

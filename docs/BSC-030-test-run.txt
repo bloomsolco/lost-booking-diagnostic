@@ -47,7 +47,7 @@ PASS  R6h deleted report can no longer be retrieved (410)
 PASS  R6i deleted purchase cannot silently regenerate (410, no model call)
 PASS  R6j admin can delete by record id
 PASS  R6k past retention, retrieval is refused even before purge runs (410 expired)
-PASS  R6l daily purge (cron GET) scrubs every expired record — {"ok":true,"purged":1}
+PASS  R6l daily purge (cron GET) scrubs every expired record — {"ok":true,"purged":1,"tombstones":{"ok":true,"records":0,"log_rows":0}}
 PASS  R6m purge cannot be triggered without the cron secret
 PASS  R6n unexpired records survive the purge
 PASS  R6o refunded purchase: retrieval refused (403) but buyer can still delete their data
@@ -74,8 +74,17 @@ PASS  R8i each record stores its retention period (retention_days) and end date 
 PASS  R8j database refuses a retention end under 1 year after the report was generated
 PASS  R8k a hung model call times out into a recorded 'failed' state (not left pending) — 504 failed model_timeout
 PASS  R8l new-style secret key sent as apikey only; legacy JWT key also as Bearer
+PASS  R9a daily job wipes a tombstone deleted more than 3 years ago, with its log rows — {"ok":true,"records":1,"log_rows":4}
+PASS  R9b a tombstone deleted 2 years ago is kept
+PASS  R9c a live report is never wiped, however old
+PASS  R9d failed-lookup log rows older than 3 years are wiped too
+PASS  R9e the wipe leaves one count-only log row with no key hash or record id
+PASS  R9f running it again changes nothing and adds no log row
+PASS  R9g the period can never be set below 3 years
+PASS  R9h the wipe flag opens nothing for the server key: direct deletes still refused
+PASS  R9i outside the wipe function, records still cannot be hard-deleted
 
-76 passed, 0 failed
+85 passed, 0 failed
 PASS  T1 invalid license → 403
 PASS  T2 refunded purchase → 403
 PASS  T3 valid license → 200 verified report

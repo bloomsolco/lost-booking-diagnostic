@@ -4,7 +4,7 @@
 //         { action: "extend", report_id | license_key, days }   retention can only move later
 //         { action: "delete", report_id | license_key, reason } scrub inputs + report
 //         { action: "purge" }                                    scrub everything past retention
-//   GET   Authorization: Bearer $CRON_SECRET                     daily purge (Vercel Cron)
+//   GET   Authorization: Bearer $CRON_SECRET                     daily purge + 3-year tombstone wipe (Vercel Cron)
 //
 // Deliberately NO read action: an operator can extend or delete a record but cannot view
 // its contents through this system. Only the buyer's license key retrieves a report.
@@ -30,8 +30,11 @@ export default async function handler(req, res) {
 
   if (req.method === "GET") {
     if (!tokenMatches(auth, process.env.CRON_SECRET)) return res.status(404).end();
-    try { return res.status(200).json(await store.purgeExpired()); }
-    catch { return res.status(503).json({ error: "purge failed; will retry on next run" }); }
+    try {
+      const purged = await store.purgeExpired();
+      const wiped = await store.wipeTombstones(); // 3-year tombstone rule
+      return res.status(200).json({ ...purged, tombstones: wiped });
+    } catch { return res.status(503).json({ error: "purge failed; will retry on next run" }); }
   }
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   if (!tokenMatches(auth, process.env.REPORT_ADMIN_TOKEN)) return res.status(404).end();
@@ -43,7 +46,7 @@ export default async function handler(req, res) {
   const hash = !reportId && key ? store.licenseHash(key) : null;
 
   try {
-    if (b.action === "purge") return res.status(200).json(await store.purgeExpired());
+    if (b.action === "purge") return res.status(200).json({ ...(await store.purgeExpired()), tombstones: await store.wipeTombstones() });
     if (!reportId && !hash) return res.status(400).json({ error: "report_id or license_key required" });
     if (b.action === "extend") {
       const days = Number(b.days);

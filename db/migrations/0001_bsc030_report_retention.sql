@@ -64,9 +64,13 @@ create table if not exists public.diagnostic_report_events (
 );
 create index if not exists diagnostic_report_events_report_idx on public.diagnostic_report_events (report_id, at);
 
+-- Append-only, with one exception: lbd_wipe_tombstones (below) may delete log rows of records
+-- deleted more than 3 years ago. It sets the transaction-local flag lbd.wipe; the delete itself
+-- still needs table DELETE rights, which no API role has, so the flag alone opens nothing.
 create or replace function public.lbd_events_append_only() returns trigger
 language plpgsql as $$
 begin
+  if tg_op = 'DELETE' and current_setting('lbd.wipe', true) = 'on' then return old; end if;
   raise exception 'diagnostic_report_events is append-only';
 end $$;
 
@@ -92,6 +96,7 @@ create trigger lbd_reports_no_truncate before truncate on public.diagnostic_repo
 create or replace function public.lbd_reports_no_delete() returns trigger
 language plpgsql as $$
 begin
+  if current_setting('lbd.wipe', true) = 'on' then return old; end if;  -- lbd_wipe_tombstones only
   raise exception 'diagnostic_reports rows are scrubbed, never deleted; use lbd_delete';
 end $$;
 drop trigger if exists lbd_reports_no_hard_delete on public.diagnostic_reports;
@@ -355,7 +360,43 @@ begin
   return jsonb_build_object('ok', true, 'purged', n);
 end $$;
 
+/* ------------------------------------------------------------------ wipe tombstones
+   Founder decision Dec 14 2026: the leftover record of a deleted diagnostic (key hash, sale id,
+   dates) and its log rows are kept for 3 years after deletion, then removed for good. Also removes
+   log rows of failed lookups older than 3 years (they reference no record). Leaves one count-only
+   log row per run, with no key hash or record id, so the wipe itself is on record.
+   Runs from the same daily job as lbd_purge_expired. The period can be raised, never below 3 years. */
+create or replace function public.lbd_wipe_tombstones(p_years int default 3, p_limit int default 500)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_cut timestamptz := now() - make_interval(years => greatest(coalesce(p_years, 3), 3));
+  v_ids uuid[]; n_rec int := 0; n_log int := 0; n_orphan int := 0;
+begin
+  select array_agg(id) into v_ids from (
+    select id from diagnostic_reports
+     where status = 'deleted' and deleted_at < v_cut
+     order by deleted_at limit greatest(coalesce(p_limit, 500), 1)
+     for update skip locked) s;
+  perform set_config('lbd.wipe', 'on', true);
+  if v_ids is not null then
+    delete from diagnostic_report_events where report_id = any(v_ids);
+    get diagnostics n_log = row_count;
+    delete from diagnostic_reports where id = any(v_ids);
+    get diagnostics n_rec = row_count;
+  end if;
+  delete from diagnostic_report_events
+   where report_id is null and at < v_cut and not (event = 'purge' and outcome = 'tombstones_wiped');
+  get diagnostics n_orphan = row_count;
+  perform set_config('lbd.wipe', 'off', true);
+  if n_rec + n_log + n_orphan > 0 then
+    perform lbd_log(null, null, 'purge', 'tombstones_wiped', 'system',
+                    jsonb_build_object('records', n_rec, 'log_rows', n_log + n_orphan, 'deleted_before', v_cut));
+  end if;
+  return jsonb_build_object('ok', true, 'records', n_rec, 'log_rows', n_log + n_orphan);
+end $$;
+
 revoke all on function
+  public.lbd_wipe_tombstones(int,int),
   public.lbd_log(uuid,text,text,text,text,jsonb),
   public.lbd_claim(text,text,text,jsonb,int,int,int),
   public.lbd_complete(uuid,int,jsonb),
@@ -377,5 +418,6 @@ grant execute on function
   public.lbd_retrieve(text),
   public.lbd_delete(text,uuid,text,text),
   public.lbd_extend(text,uuid,int,text),
-  public.lbd_purge_expired(int)
+  public.lbd_purge_expired(int),
+  public.lbd_wipe_tombstones(int,int)
 to service_role;

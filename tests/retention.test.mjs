@@ -366,5 +366,36 @@ supa.handle = realHandle; process.env.SUPABASE_SERVICE_KEY = FAKE_KEY;
 check("R8l", "new-style secret key sent as apikey only; legacy JWT key also as Bearer",
   seen[0].apikey === "sb_secret_TESTONLY" && !("Authorization" in seen[0]) && seen[1].Authorization === "Bearer eyJTESTONLY.jwt.sig");
 
+/* =============================== R9 3-year tombstone wipe (founder decision Dec 14) === */
+const KEY_T1 = "TESTKEY-TOMB0000-TOMB0000-TOMB1414", KEY_T2 = "TESTKEY-TOMB0000-TOMB0000-TOMB2525", KEY_T3 = "TESTKEY-TOMB0000-TOMB0000-TOMB3636";
+for (const k of [KEY_T1, KEY_T2, KEY_T3]) await generate(k);
+await buyerDelete(KEY_T1); await buyerDelete(KEY_T2);
+// T1 deleted 3 years + 1 day ago; T2 deleted 2 years ago; T3 is a live, complete report made long ago.
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '5 years', deleted_at = now() - interval '3 years 1 day' where license_hash=$1", [sha(KEY_T1)]);
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '4 years', deleted_at = now() - interval '2 years' where license_hash=$1", [sha(KEY_T2)]);
+await supa.db.query("update diagnostic_reports set created_at = now() - interval '6 years', completed_at = now() - interval '6 years', retain_until = now() + interval '30 days' where license_hash=$1", [sha(KEY_T3)]);
+await supa.db.exec("alter table diagnostic_report_events disable trigger lbd_events_no_change"); // test setup only: backdate a failed lookup
+await supa.db.query("update diagnostic_report_events set at = now() - interval '4 years' where license_hash=$1 and outcome='not_found'", [sha(KEY_B)]);
+await supa.db.exec("alter table diagnostic_report_events enable trigger lbd_events_no_change");
+const t1Id = (await rowFor(KEY_T1)).id;
+r = await hit(admin, { method: "GET", auth: `Bearer ${CRON_SECRET}` });
+check("R9a", "daily job wipes a tombstone deleted more than 3 years ago, with its log rows",
+  r.statusCode === 200 && r.body.tombstones?.records === 1 && !(await rowFor(KEY_T1)) && (await supa.q("select count(*)::int n from diagnostic_report_events where report_id=$1", [t1Id]))[0].n === 0, JSON.stringify(r.body.tombstones));
+check("R9b", "a tombstone deleted 2 years ago is kept", (await rowFor(KEY_T2))?.status === "deleted");
+check("R9c", "a live report is never wiped, however old", (await rowFor(KEY_T3))?.status === "complete");
+check("R9d", "failed-lookup log rows older than 3 years are wiped too", (await eventsFor(KEY_B)).every((e) => e.outcome !== "not_found"));
+const wipeLog = await supa.q("select * from diagnostic_report_events where event='purge' and outcome='tombstones_wiped'");
+check("R9e", "the wipe leaves one count-only log row with no key hash or record id",
+  wipeLog.length === 1 && wipeLog[0].license_hash === null && wipeLog[0].report_id === null && wipeLog[0].detail.records === 1);
+r = await hit(admin, { method: "GET", auth: `Bearer ${CRON_SECRET}` });
+check("R9f", "running it again changes nothing and adds no log row", r.body.tombstones?.records === 0 && (await supa.q("select count(*)::int n from diagnostic_report_events where outcome='tombstones_wiped'"))[0].n === 1);
+await supa.db.query("select lbd_wipe_tombstones(1, 500)"); // asking for 1 year is raised to the 3-year floor
+check("R9g", "the period can never be set below 3 years", (await rowFor(KEY_T2))?.status === "deleted");
+const flagHack = await (async () => { try { await supa.db.exec("set role service_role"); await supa.db.exec("select set_config('lbd.wipe','on',false)"); await supa.db.query("delete from diagnostic_reports"); return "allowed"; } catch { return "refused"; } finally { await supa.db.exec("reset role"); } })();
+check("R9h", "the wipe flag opens nothing for the server key: direct deletes still refused", flagHack === "refused");
+let ownerDel = "refused";
+try { await supa.db.query("delete from diagnostic_reports where license_hash=$1", [sha(KEY_T2)]); ownerDel = "allowed"; } catch { /* expected */ }
+check("R9i", "outside the wipe function, records still cannot be hard-deleted", ownerDel === "refused");
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
